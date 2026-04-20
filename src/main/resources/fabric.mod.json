@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "autobuildbridge",
+  "version": "${version}",
+  "name": "AutoBuild Bridge",
+  "description": "Companion mod to trigger Baritone building from Litematica placements.",
+  "authors": [
+    "Akhil"
+  ],
+  "license": "CC0-1.0",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "com.autobuildbridge.AutoBuildBridgeMod"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.17.3",
+    "fabric-api": "*",
+    "minecraft": "~1.21.10",
+    "java": ">=21"
+  }
+}
