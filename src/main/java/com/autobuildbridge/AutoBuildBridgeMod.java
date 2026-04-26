@@ -30,6 +30,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.Arrays;
@@ -81,6 +82,9 @@ public class AutoBuildBridgeMod implements ClientModInitializer {
     private static BlockPos lastLookedTaggedChestPos;
     private static long lastLookedTaggedChestAt;
     private static boolean humanizeModeEnabled = false;
+    private static boolean orientationStrictMode = true;
+    private static final Map<String, BuildSettings> buildSettingsByKey = new LinkedHashMap<>();
+    private static String activeBuildSettingsKey;
 
     private static class RefillPoint {
         String tag;
@@ -94,9 +98,16 @@ public class AutoBuildBridgeMod implements ClientModInitializer {
         Map<String, Integer> lastKnownItems = new LinkedHashMap<>();
     }
 
+    private static class BuildSettings {
+        boolean humanize = false;
+        boolean orientationStrict = true;
+        long updatedAt = 0L;
+    }
+
     @Override
     public void onInitializeClient() {
         loadRefillPoints();
+        loadBuildSettings();
 
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) -> {
             dispatcher.register(ClientCommandManager.literal("abuild")
@@ -116,6 +127,10 @@ public class AutoBuildBridgeMod implements ClientModInitializer {
                             .then(ClientCommandManager.argument("enabled", BoolArgumentType.bool())
                                 .executes(this::setHumanizeMode))
                             .executes(this::humanizeStatus))
+                        .then(ClientCommandManager.literal("orientation")
+                            .then(ClientCommandManager.argument("strict", BoolArgumentType.bool())
+                                .executes(this::setOrientationMode))
+                            .executes(this::orientationStatus))
                         .then(ClientCommandManager.literal("hudstate")
                             .executes(this::hudState))
                         .then(ClientCommandManager.literal("refreshmaterials")
@@ -341,6 +356,8 @@ public class AutoBuildBridgeMod implements ClientModInitializer {
             return 0;
         }
 
+        switchToBuildSettingsForPlacement(placementIndex);
+
         prepPathing(context);
         boolean refreshed = refreshLitematicaMaterials(placementIndex);
 
@@ -398,7 +415,7 @@ public class AutoBuildBridgeMod implements ClientModInitializer {
 
     private int status(CommandContext<FabricClientCommandSource> context) {
         context.getSource().sendFeedback(Text.literal(
-                PREFIX + "State=" + runState + ", activePlacement=#" + activePlacementIndex + ", humanize=" + humanizeModeEnabled + ", usage: /abuild start [placement]"
+                PREFIX + "State=" + runState + ", activePlacement=#" + activePlacementIndex + ", buildKey=" + (activeBuildSettingsKey == null ? "none" : activeBuildSettingsKey) + ", humanize=" + humanizeModeEnabled + ", orientationStrict=" + orientationStrictMode + ", usage: /abuild start [placement]"
         ));
         return 1;
     }
@@ -413,8 +430,140 @@ public class AutoBuildBridgeMod implements ClientModInitializer {
         humanizeModeEnabled = enabled;
 
         applyHumanizeProfile(enabled);
+        persistActiveBuildSettings();
         context.getSource().sendFeedback(Text.literal(PREFIX + "Humanize mode set to " + enabled));
         return 1;
+    }
+
+    private int orientationStatus(CommandContext<FabricClientCommandSource> context) {
+        context.getSource().sendFeedback(Text.literal(PREFIX + "Orientation strict mode is " + orientationStrictMode + ". Use /abuild orientation <true|false>."));
+        return 1;
+    }
+
+    private int setOrientationMode(CommandContext<FabricClientCommandSource> context) {
+        boolean strict = BoolArgumentType.getBool(context, "strict");
+        orientationStrictMode = strict;
+        applyOrientationMode(strict);
+        persistActiveBuildSettings();
+        context.getSource().sendFeedback(Text.literal(PREFIX + "Orientation strict mode set to " + strict + " (Baritone + Litematica overlay synced)."));
+        return 1;
+    }
+
+    private void switchToBuildSettingsForPlacement(int placementIndex) {
+        String key = null;
+        try {
+            Object placement = resolvePlacement(placementIndex);
+            if (placement != null) {
+                key = resolveBuildSettingsKey(placement, placementIndex);
+            }
+        } catch (Throwable t) {
+            LOGGER.debug("Could not resolve placement for build settings, using fallback key", t);
+        }
+
+        if (key == null || key.isBlank()) {
+            key = "placement-index:" + placementIndex;
+        }
+
+        activeBuildSettingsKey = key;
+        applySavedBuildSettingsIfPresent(key);
+    }
+
+    private String resolveBuildSettingsKey(Object placement, int placementIndex) {
+        String placementName = valueAsString(invokeNoThrow(placement, "getName", "getPlacementName", "getDisplayName"));
+        String origin = readOriginString(placement);
+
+        String schematicName = "unknown";
+        Object schematic = invokeNoThrow(placement, "getSchematic");
+        if (schematic != null) {
+            Object metadata = invokeNoThrow(schematic, "getMetadata", "getSchematicMetadata");
+            String fromMetadata = valueAsString(invokeNoThrow(metadata, "getName", "getDisplayName"));
+            if (fromMetadata != null && !fromMetadata.isBlank()) {
+                schematicName = fromMetadata;
+            } else {
+                String direct = valueAsString(invokeNoThrow(schematic, "getName", "getFileName", "getDisplayName"));
+                if (direct != null && !direct.isBlank()) {
+                    schematicName = direct;
+                }
+            }
+        }
+
+        if (placementName == null || placementName.isBlank()) {
+            placementName = "placement-" + placementIndex;
+        }
+
+        return "schematic:" + sanitizeSettingsKeyPart(schematicName) + "|placement:" + sanitizeSettingsKeyPart(placementName) + "|origin:" + sanitizeSettingsKeyPart(origin);
+    }
+
+    private String readOriginString(Object placement) {
+        Object originObj = invokeNoThrow(placement, "getOrigin", "getPosition", "getBlockPos");
+        if (originObj == null) {
+            return "unknown";
+        }
+
+        Number x = valueAsNumber(invokeNoThrow(originObj, "getX", "x"));
+        Number y = valueAsNumber(invokeNoThrow(originObj, "getY", "y"));
+        Number z = valueAsNumber(invokeNoThrow(originObj, "getZ", "z"));
+        if (x == null || y == null || z == null) {
+            return "unknown";
+        }
+
+        return x.intValue() + "," + y.intValue() + "," + z.intValue();
+    }
+
+    private Object invokeNoThrow(Object target, String... methodNames) {
+        try {
+            return invokeAnyNoArg(target, methodNames);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private String valueAsString(Object value) {
+        if (value == null) {
+            return null;
+        }
+        String s = String.valueOf(value).trim();
+        return s.isEmpty() ? null : s;
+    }
+
+    private Number valueAsNumber(Object value) {
+        if (value instanceof Number n) {
+            return n;
+        }
+        return null;
+    }
+
+    private String sanitizeSettingsKeyPart(String raw) {
+        String s = raw == null ? "unknown" : raw.trim().toLowerCase(Locale.ROOT);
+        if (s.isEmpty()) {
+            return "unknown";
+        }
+        return s.replaceAll("[^a-z0-9._:-]", "_");
+    }
+
+    private void applySavedBuildSettingsIfPresent(String key) {
+        BuildSettings settings = buildSettingsByKey.get(key);
+        if (settings == null) {
+            return;
+        }
+
+        humanizeModeEnabled = settings.humanize;
+        orientationStrictMode = settings.orientationStrict;
+        LOGGER.info("Loaded persisted build settings for key {} (humanize={}, orientationStrict={})", key, humanizeModeEnabled, orientationStrictMode);
+    }
+
+    private void persistActiveBuildSettings() {
+        if (activeBuildSettingsKey == null || activeBuildSettingsKey.isBlank()) {
+            String fallback = "placement-index:" + Math.max(1, activePlacementIndex);
+            activeBuildSettingsKey = fallback;
+        }
+
+        BuildSettings settings = new BuildSettings();
+        settings.humanize = humanizeModeEnabled;
+        settings.orientationStrict = orientationStrictMode;
+        settings.updatedAt = System.currentTimeMillis();
+        buildSettingsByKey.put(activeBuildSettingsKey, settings);
+        saveBuildSettings();
     }
 
     private int hudState(CommandContext<FabricClientCommandSource> context) {
@@ -459,6 +608,7 @@ public class AutoBuildBridgeMod implements ClientModInitializer {
         sendBaritoneChatCommand("#set chatDebug false");
         sendBaritoneChatCommand("#set renderPath false");
         sendBaritoneChatCommand("#set renderGoal false");
+        applyOrientationMode(orientationStrictMode);
 
         if (humanizeModeEnabled) {
             applyHumanizeProfile(true);
@@ -495,6 +645,99 @@ public class AutoBuildBridgeMod implements ClientModInitializer {
             sendBaritoneChatCommand("#set blockBreakSpeed 6");
             sendBaritoneChatCommand("#set ticksBetweenInventoryMoves 1");
             sendBaritoneChatCommand("#set inventoryMoveOnlyIfStationary false");
+        }
+    }
+
+    private void applyOrientationMode(boolean strict) {
+        sendBaritoneChatCommand("#set buildIgnoreDirection " + (!strict));
+
+        boolean overlayApplied = applyLitematicaWrongStateOverlay(strict);
+        if (!overlayApplied) {
+            LOGGER.debug("Could not sync Litematica wrong-state overlay toggle (strict={})", strict);
+        }
+    }
+
+    private boolean applyLitematicaWrongStateOverlay(boolean enabled) {
+        String[] visualClassNames = {
+                "litematica.config.Configs$Visuals",
+                "fi.dy.masa.litematica.config.Configs$Visuals"
+        };
+
+        for (String className : visualClassNames) {
+            try {
+                Class<?> visualsClass = Class.forName(className);
+                Field field = visualsClass.getField("SCHEMATIC_OVERLAY_TYPE_WRONG_STATE");
+                Object configObj = field.get(null);
+                if (configObj == null) {
+                    continue;
+                }
+
+                if (!setBooleanConfigValue(configObj, enabled)) {
+                    continue;
+                }
+
+                triggerLitematicaRendererRefresh();
+                return true;
+            } catch (ClassNotFoundException ignored) {
+            } catch (Throwable t) {
+                LOGGER.debug("Failed to apply Litematica wrong-state overlay setting via {}", className, t);
+            }
+        }
+
+        return false;
+    }
+
+    private boolean setBooleanConfigValue(Object configObj, boolean value) {
+        try {
+            for (Method method : configObj.getClass().getMethods()) {
+                if (!"setBooleanValue".equals(method.getName()) && !"setValue".equals(method.getName())) {
+                    continue;
+                }
+
+                Class<?>[] params = method.getParameterTypes();
+                if (params.length == 1 && (params[0] == boolean.class || params[0] == Boolean.class)) {
+                    method.invoke(configObj, value);
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+
+        try {
+            Method getValue = configObj.getClass().getMethod("getBooleanValue");
+            Object current = getValue.invoke(configObj);
+            if (current instanceof Boolean currentBool) {
+                if (currentBool == value) {
+                    return true;
+                }
+                Method toggle = configObj.getClass().getMethod("toggleBooleanValue");
+                toggle.invoke(configObj);
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+
+        return false;
+    }
+
+    private void triggerLitematicaRendererRefresh() {
+        String[] notifierClassNames = {
+                "litematica.world.SchematicWorldRenderingNotifier",
+                "fi.dy.masa.litematica.world.SchematicWorldRenderingNotifier"
+        };
+
+        for (String className : notifierClassNames) {
+            try {
+                Class<?> notifierClass = Class.forName(className);
+                Field instanceField = notifierClass.getField("INSTANCE");
+                Object notifier = instanceField.get(null);
+                Method updateAll = notifierClass.getMethod("updateAll");
+                updateAll.invoke(notifier);
+                return;
+            } catch (ClassNotFoundException ignored) {
+            } catch (Throwable t) {
+                LOGGER.debug("Failed to refresh Litematica renderer via {}", className, t);
+            }
         }
     }
 
@@ -796,6 +1039,69 @@ public class AutoBuildBridgeMod implements ClientModInitializer {
         MinecraftClient mc = MinecraftClient.getInstance();
         Path root = mc != null ? mc.runDirectory.toPath() : Path.of(".");
         return root.resolve("config").resolve("autobuildbridge").resolve("chests.json");
+    }
+
+    private Path getBuildSettingsPath() {
+        MinecraftClient mc = MinecraftClient.getInstance();
+        Path root = mc != null ? mc.runDirectory.toPath() : Path.of(".");
+        return root.resolve("config").resolve("autobuildbridge").resolve("build_settings.json");
+    }
+
+    private void loadBuildSettings() {
+        try {
+            Path path = getBuildSettingsPath();
+            buildSettingsByKey.clear();
+            if (!Files.exists(path)) {
+                return;
+            }
+
+            String json = Files.readString(path, StandardCharsets.UTF_8);
+            JsonObject root = JsonParser.parseString(json).getAsJsonObject();
+            JsonObject builds = root.has("builds") && root.get("builds").isJsonObject() ? root.getAsJsonObject("builds") : null;
+            if (builds == null) {
+                return;
+            }
+
+            for (String key : builds.keySet()) {
+                if (!builds.get(key).isJsonObject()) {
+                    continue;
+                }
+                JsonObject o = builds.getAsJsonObject(key);
+                BuildSettings s = new BuildSettings();
+                s.humanize = o.has("humanize") && o.get("humanize").getAsBoolean();
+                s.orientationStrict = !o.has("orientationStrict") || o.get("orientationStrict").getAsBoolean();
+                s.updatedAt = o.has("updatedAt") ? o.get("updatedAt").getAsLong() : 0L;
+                buildSettingsByKey.put(key, s);
+            }
+
+            LOGGER.info("Loaded {} persisted build setting profiles", buildSettingsByKey.size());
+        } catch (Throwable t) {
+            LOGGER.warn("Failed to load persisted build settings", t);
+        }
+    }
+
+    private void saveBuildSettings() {
+        try {
+            Path path = getBuildSettingsPath();
+            Files.createDirectories(path.getParent());
+
+            JsonObject root = new JsonObject();
+            JsonObject builds = new JsonObject();
+
+            for (Map.Entry<String, BuildSettings> e : buildSettingsByKey.entrySet()) {
+                BuildSettings s = e.getValue();
+                JsonObject o = new JsonObject();
+                o.addProperty("humanize", s.humanize);
+                o.addProperty("orientationStrict", s.orientationStrict);
+                o.addProperty("updatedAt", s.updatedAt);
+                builds.add(e.getKey(), o);
+            }
+
+            root.add("builds", builds);
+            Files.writeString(path, root.toString(), StandardCharsets.UTF_8);
+        } catch (Throwable t) {
+            LOGGER.warn("Failed to save persisted build settings", t);
+        }
     }
 
     private void ensureChestProfileContext() {
